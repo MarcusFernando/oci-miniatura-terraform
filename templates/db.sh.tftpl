@@ -1,0 +1,165 @@
+#!/bin/bash
+# Camada de dados: PostgreSQL 16 em VM A1 privada, dados em block volume dedicado,
+# TLS no listener, acesso só da sub-rede de app, backup lógico diário para Object Storage
+# via Service Gateway com instance principal. Senha do papel 'app' vem do OCI Vault.
+set -euo pipefail
+exec > >(tee -a /var/log/candidate-bootstrap.log) 2>&1
+
+DEV=/dev/oracleoci/oraclevdb
+PGROOT=/var/lib/pgsql
+PGDATA=$PGROOT/data
+
+dnf -y module enable postgresql:16
+dnf -y install postgresql-server postgresql-contrib jq openssl
+dnf -y install python39-oci-cli || dnf -y install python3-oci-cli
+
+# Aguarda o anexo do volume de dados (criado depois da VM).
+for i in $(seq 1 180); do [ -e "$DEV" ] && break; sleep 10; done
+[ -e "$DEV" ] || { echo "volume de dados ausente: $DEV" >&2; exit 1; }
+blkid "$DEV" >/dev/null 2>&1 || mkfs.xfs -L pgdata "$DEV"
+grep -q '^LABEL=pgdata ' /etc/fstab || echo 'LABEL=pgdata /var/lib/pgsql xfs defaults,nofail 0 2' >> /etc/fstab
+mount -a
+chown postgres:postgres "$PGROOT"
+chmod 0700 "$PGROOT"
+restorecon -R "$PGROOT"
+
+if [ ! -f "$PGDATA/PG_VERSION" ]; then
+  postgresql-setup --initdb
+fi
+
+MYIP=$(hostname -I | awk '{print $1}')
+if [ ! -f "$PGDATA/server.key" ]; then
+  runuser -u postgres -- openssl req -x509 -newkey rsa:3072 -nodes -days 825 -subj "/CN=db" \
+    -keyout "$PGDATA/server.key" -out "$PGDATA/server.crt"
+  chmod 0600 "$PGDATA/server.key"
+fi
+
+cat > "$PGDATA/candidate.conf" <<CONF
+listen_addresses = 'localhost,$MYIP'
+port = ${db_port}
+password_encryption = 'scram-sha-256'
+ssl = on
+ssl_min_protocol_version = 'TLSv1.2'
+log_connections = on
+log_disconnections = on
+CONF
+grep -q "^include_if_exists = 'candidate.conf'" "$PGDATA/postgresql.conf" || \
+  echo "include_if_exists = 'candidate.conf'" >> "$PGDATA/postgresql.conf"
+
+cat > "$PGDATA/pg_hba.conf" <<'HBA'
+# TYPE   DATABASE  USER      ADDRESS        METHOD
+local    all       postgres                 peer
+local    all       all                      peer
+hostssl  appdb     app       ${app_cidr}  scram-sha-256
+HBA
+chown postgres:postgres "$PGDATA/candidate.conf" "$PGDATA/pg_hba.conf"
+
+firewall-cmd --permanent --add-port=${db_port}/tcp
+firewall-cmd --reload
+systemctl enable --now postgresql
+
+# Segredo do Vault -> papel 'app' (idempotente). Senha só em memória/arquivo temporário 0600.
+cat > /usr/local/sbin/candidate-fetch-secret <<'SH'
+#!/bin/bash
+set -euo pipefail
+for i in $(seq 1 60); do
+  if v=$(oci secrets secret-bundle get --auth instance_principal --secret-id '${secret_id}' \
+        --query 'data."secret-bundle-content".content' --raw-output 2>/dev/null) && [ -n "$v" ]; then
+    printf '%s' "$v" | base64 -d
+    exit 0
+  fi
+  sleep 30
+done
+echo "falha ao ler segredo do Vault" >&2
+exit 1
+SH
+chmod 0700 /usr/local/sbin/candidate-fetch-secret
+
+PGAPP_PW=$(/usr/local/sbin/candidate-fetch-secret)
+export PGAPP_PW
+runuser -u postgres --preserve-environment -- psql -v ON_ERROR_STOP=1 -d postgres <<'SQL'
+\getenv pw PGAPP_PW
+SELECT 'CREATE ROLE app LOGIN' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app') \gexec
+ALTER ROLE app PASSWORD :'pw';
+SELECT 'CREATE DATABASE appdb OWNER app' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'appdb') \gexec
+\c appdb
+CREATE TABLE IF NOT EXISTS visits (id bigserial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE visits OWNER TO app;
+SQL
+unset PGAPP_PW
+
+# ---------------------------------------------------------------- backup
+install -d -o postgres -g postgres -m 0700 "$PGROOT/backup"
+
+cat > /usr/local/sbin/candidate-pg-backup <<'SH'
+#!/bin/bash
+# Dump lógico (formato custom) + SHA-256, enviados sem sobrescrever (--no-overwrite).
+set -euo pipefail
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+DIR=/var/lib/pgsql/backup
+F="$DIR/appdb-$TS.dump"
+runuser -u postgres -- pg_dump -Fc -d appdb -f "$F"
+(cd "$DIR" && sha256sum "appdb-$TS.dump" > "appdb-$TS.dump.sha256")
+for obj in "appdb-$TS.dump" "appdb-$TS.dump.sha256"; do
+  oci os object put --auth instance_principal --namespace '${namespace}' --bucket-name '${bucket}' \
+    --name "postgres/$obj" --file "$DIR/$obj" --no-overwrite
+done
+find "$DIR" -name 'appdb-*' -mtime +2 -delete
+echo "backup ok: postgres/appdb-$TS.dump"
+SH
+chmod 0700 /usr/local/sbin/candidate-pg-backup
+
+cat > /usr/local/sbin/candidate-pg-restore-test <<'SH'
+#!/bin/bash
+# Teste de restauração: baixa o dump mais recente, confere SHA-256, restaura em banco
+# descartável e informa a contagem de linhas; não compara com a origem.
+set -euo pipefail
+WORK=$(mktemp -d /var/lib/pgsql/backup/restore.XXXXXX)
+chown postgres:postgres "$WORK"
+DB=appdb_restore_test_$${WORK##*.}
+CREATED=0
+cleanup() { rm -rf "$WORK"; if [ "$CREATED" = 1 ]; then runuser -u postgres -- dropdb --if-exists "$DB"; fi; }
+trap cleanup EXIT
+LATEST=$(oci os object list --auth instance_principal --namespace '${namespace}' --bucket-name '${bucket}' \
+  --prefix postgres/appdb- --all | jq -r '[.data[].name | select(endswith(".dump"))] | sort | last')
+[ -n "$LATEST" ] && [ "$LATEST" != "null" ] || { echo "nenhum backup encontrado" >&2; exit 1; }
+B=$(basename "$LATEST")
+for obj in "$B" "$B.sha256"; do
+  oci os object get --auth instance_principal --namespace '${namespace}' --bucket-name '${bucket}' \
+    --name "postgres/$obj" --file "$WORK/$obj"
+done
+(cd "$WORK" && sha256sum -c "$B.sha256")
+chown postgres:postgres "$WORK"/*
+runuser -u postgres -- createdb "$DB"
+CREATED=1
+runuser -u postgres -- pg_restore --no-owner --exit-on-error -d "$DB" "$WORK/$B"
+N=$(runuser -u postgres -- psql -tA -d "$DB" -c 'SELECT count(*) FROM visits')
+echo "restore ok: $LATEST visits=$N em $(date -u +%FT%TZ)"
+SH
+chmod 0700 /usr/local/sbin/candidate-pg-restore-test
+
+cat > /etc/systemd/system/candidate-pg-backup.service <<'UNIT'
+[Unit]
+Description=Backup logico do PostgreSQL para Object Storage
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/candidate-pg-backup
+UNIT
+
+cat > /etc/systemd/system/candidate-pg-backup.timer <<'UNIT'
+[Unit]
+Description=Backup diario do PostgreSQL (RPO alvo 24h)
+
+[Timer]
+OnCalendar=*-*-* ${backup_hour_utc}:00:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now candidate-pg-backup.timer
